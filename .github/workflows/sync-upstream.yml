@@ -66,6 +66,25 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
 
+      - name: Trigger Pages deploy
+        if: steps.sync.outcome == 'success'
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          api="https://api.cloudflare.com/client/v4/accounts/${CF_ACCOUNT_ID}/pages/projects/imgbed"
+          resp=$(curl -sS -X POST "${api}/deployments" -H "Authorization: Bearer ${CF_API_TOKEN}" -H "Content-Type: application/json" -d '{"branch":"main"}')
+          echo "$resp" | python3 -c "import json,sys; d=json.load(sys.stdin); print('trigger:', d.get('success'), (d.get('result') or {}).get('id')); sys.exit(0 if d.get('success') else 1)"
+          dep_id=$(echo "$resp" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['id'])")
+          for i in $(seq 1 30); do
+            st=$(curl -sS "${api}/deployments/${dep_id}" -H "Authorization: Bearer ${CF_API_TOKEN}" | python3 -c "import json,sys; print((json.load(sys.stdin).get('result') or {}).get('latest_stage',{}).get('status',''))")
+            echo "deploy ${dep_id} stage: ${st}"
+            case "$st" in success) exit 0;; failure|canceled) exit 1;; esac
+            sleep 20
+          done
+          echo "Pages deploy timed out"; exit 1
+
       - name: Sync failure guidance
         if: failure() && steps.sync.outcome == 'failure'
         run: |
