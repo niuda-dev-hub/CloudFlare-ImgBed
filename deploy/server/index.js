@@ -11,9 +11,12 @@ import { getConnInfo } from '@hono/node-server/conninfo';
 import { existsSync, readFileSync, readdirSync, statSync, mkdirSync } from 'fs';
 import { join, resolve, dirname } from 'path';
 import { fileURLToPath, pathToFileURL } from 'url';
+import { lookup as dnsLookup } from 'dns/promises';
 import { SqliteD1 } from './sqliteD1.js';
 import { LocalR2Storage } from './r2Storage.js';
 import { dockerImageProcessor } from './imageProcessor.js';
+import { startExpiryCleanupTimer } from './expiryCleanup.js';
+import { withProjectHeaders } from '../../functions/utils/projectHeaders.js';
 
 const NativeResponse = globalThis.Response;
 
@@ -123,6 +126,9 @@ function createEnv() {
         img_d1: sqliteD1,
         img_r2: r2Storage,
         IMAGE_PROCESSOR: dockerImageProcessor,
+        // Lets /api/fetchRes check the addresses a target hostname resolves
+        // to, so a wildcard DNS name cannot reach the LAN (#746).
+        DNS_LOOKUP: (hostname) => dnsLookup(hostname, { all: true, verbatim: true }),
     };
 }
 
@@ -401,11 +407,8 @@ async function fetchWithNativeResponse(request, env, executionCtx) {
     if (!response) {
         return response;
     }
-    return new NativeResponse(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers: response.headers,
-    });
+    // 同时覆盖 Functions、静态文件、SPA 回退以及适配层生成的错误响应。
+    return withProjectHeaders(response, NativeResponse);
 }
 
 serve({
@@ -415,4 +418,13 @@ serve({
     console.log(`Server running at http://0.0.0.0:${info.port}`);
     console.log(`Data directory: ${DATA_DIR}`);
     console.log(`Mode: Docker (Native Node.js)`);
+});
+
+// ==================== 文件有效期清理 ====================
+
+const { runExpiryCleanupJob } = await import(pathToFileURL(join(FUNCTIONS_DIR, 'utils', 'fileExpiryService.js')).href);
+startExpiryCleanupTimer({
+    runExpiryCleanupJob,
+    createEnv,
+    intervalMinutes: Number(process.env.EXPIRY_CLEANUP_INTERVAL_MINUTES ?? 10),
 });

@@ -1,3 +1,8 @@
+// How many times a rate-limited message delete is retried and the longest acceptable wait (seconds);
+// chunked files delete several messages in a row
+const DELETE_RATE_LIMIT_RETRIES = 2;
+const MAX_DELETE_RETRY_AFTER_SECONDS = 5;
+
 /**
  * Discord API 封装类
  * 用于上传文件到 Discord 频道并获取文件
@@ -86,12 +91,14 @@ export class DiscordAPI {
      * @param {number} maxRetries - 最大重试次数（默认 3 次）
      * @returns {Promise<Object|null>} 消息数据或 null
      */
-    async getMessage(channelId, messageId, maxRetries = 3) {
+    async getMessage(channelId, messageId, maxRetries = 3, { signal } = {}) {
         for (let attempt = 0; attempt <= maxRetries; attempt++) {
             try {
+                signal?.throwIfAborted();
                 const response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
                     method: 'GET',
-                    headers: this.defaultHeaders
+                    headers: this.defaultHeaders,
+                    signal
                 });
 
                 // 429 速率限制：等待后重试
@@ -114,6 +121,7 @@ export class DiscordAPI {
                 const messageData = await response.json();
                 return messageData;
             } catch (error) {
+                if (signal) throw error;
                 console.error('Error getting Discord message:', error.message);
                 if (attempt < maxRetries) {
                     await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
@@ -131,8 +139,8 @@ export class DiscordAPI {
      * @param {string} messageId - 消息 ID
      * @returns {Promise<string|null>} 文件 URL 或 null
      */
-    async getFileURL(channelId, messageId) {
-        const message = await this.getMessage(channelId, messageId);
+    async getFileURL(channelId, messageId, { signal, maxRetries = 3 } = {}) {
+        const message = await this.getMessage(channelId, messageId, maxRetries, { signal });
         
         if (message && message.attachments && message.attachments.length > 0) {
             return message.attachments[0].url;
@@ -162,18 +170,49 @@ export class DiscordAPI {
      * 删除消息（用于删除文件）
      * @param {string} channelId - 频道 ID
      * @param {string} messageId - 消息 ID
+     * @param {{remaining: number}} [requestBudget] - optional allowance for rate-limit retries: the caller counts the
+     *   first request, each retry takes one, and when it runs out there are no more retries and it counts as a failure
      * @returns {Promise<boolean>} 是否删除成功
      */
-    async deleteMessage(channelId, messageId) {
+    async deleteMessage(channelId, messageId, requestBudget) {
         try {
-            const response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
-                method: 'DELETE',
-                headers: this.defaultHeaders
-            });
+            let response;
+            for (let attempt = 0; ; attempt++) {
+                if (requestBudget && attempt > 0) {
+                    if (requestBudget.remaining <= 0) return false;
+                    requestBudget.remaining--;
+                }
+                response = await fetch(`${this.baseURL}/channels/${channelId}/messages/${messageId}`, {
+                    method: 'DELETE',
+                    headers: this.defaultHeaders
+                });
+                // When rate-limited, wait Discord's retry_after (seconds) and retry; with no valid wait, too long a wait,
+                // or no retries left, count as a failure
+                if (response.status !== 429 || attempt >= DELETE_RATE_LIMIT_RETRIES) break;
+                const limit = await response.clone().json().catch(() => null);
+                // Accept only a numeric retry_after in the body or a non-empty numeric Retry-After header;
+                // other values (booleans, strings etc.) aren't retried
+                const bodyDelay = limit?.retry_after;
+                const headerDelay = response.headers.get('Retry-After')?.trim();
+                const retryAfter = bodyDelay !== undefined && bodyDelay !== null
+                    ? (typeof bodyDelay === 'number' ? bodyDelay : NaN)
+                    : (headerDelay ? Number(headerDelay) : NaN);
+                if (!(retryAfter >= 0 && retryAfter <= MAX_DELETE_RETRY_AFTER_SECONDS)) break;
+                await new Promise(resolve => setTimeout(resolve, retryAfter * 1000));
+            }
 
             // Discord 删除成功返回 204 No Content
             if (response.status === 204 || response.ok) {
                 return true;
+            }
+
+            // 只有 Unknown Message（10008）表示消息已不存在，删除的目的已经达到；
+            // 频道不存在、无权访问等其他 404 仍按失败处理
+            if (response.status === 404) {
+                const error = await response.json().catch(() => null);
+                if (error?.code === 10008) {
+                    return true;
+                }
             }
 
             console.error('Discord deleteMessage error:', response.status, response.statusText);
