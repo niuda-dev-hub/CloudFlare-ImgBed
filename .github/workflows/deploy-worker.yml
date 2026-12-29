@@ -40,8 +40,10 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     env:
-      # 未配置令牌时跳过自动部署，手动运行时报告缺少的配置。
-      SHOULD_DEPLOY: ${{ github.event_name == 'workflow_dispatch' || secrets.CLOUDFLARE_API_TOKEN != '' }}
+      # Fork-only (niuda-dev-hub): 图床生产走 Pages 项目 imgbed，Worker 部署停用 — 2026-12-29 改为 false。
+      # 原因：上游 12-27 起 Workers 部署要 D1 权限（本仓库 token 没有）会天天红；且该 Worker 无 KV/D1 绑定、无密码。
+      # 若上游改这一行，合并冲突时保留本 fork 的 SHOULD_DEPLOY: 'false'。
+      SHOULD_DEPLOY: 'false'
       WORKER_NAME: ${{ inputs.worker_name || secrets.WORKER_NAME || 'cloudflare-imgbed' }}
     steps:
       - name: Skip unconfigured deployment
